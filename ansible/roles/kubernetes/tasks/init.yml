@@ -1,4 +1,63 @@
 ---
+- name: Check if cluster is already initialized
+  stat:
+    path: /etc/kubernetes/admin.conf
+  register: kubeadm_init_done
+
+- name: Deploy kubeadm config file
+  template:
+    src: kubeadm-config.yaml.j2
+    dest: /etc/kubernetes/kubeadm-config.yaml
+    mode: "0644"
+  when: not kubeadm_init_done.stat.exists
+
+# --- Phase 1: certs + kubeconfig ---
+
+- name: Run preflight checks
+  command: kubeadm init phase preflight --config /etc/kubernetes/kubeadm-config.yaml
+  when: not kubeadm_init_done.stat.exists
+
+- name: Generate cluster certificates
+  command: kubeadm init phase certs all --config /etc/kubernetes/kubeadm-config.yaml
+  when: not kubeadm_init_done.stat.exists
+
+- name: Generate kubeconfig files
+  command: kubeadm init phase kubeconfig all --config /etc/kubernetes/kubeadm-config.yaml
+  when: not kubeadm_init_done.stat.exists
+
+# Patch kubelet.conf so the kubelet can register the node before the VIP is up.
+- name: Patch kubelet.conf to use local API during init
+  replace:
+    path: /etc/kubernetes/kubelet.conf
+    regexp: 'server: https://{{ kube_vip_address }}:6443'
+    replace: 'server: https://127.0.0.1:6443'
+  when: not kubeadm_init_done.stat.exists
+
+# Patch super-admin.conf (has O=system:masters, immediately allowed by cluster-admin
+# binding after controller-manager RBAC bootstrap) to use 127.0.0.1.
+- name: Patch super-admin.conf to use local API
+  replace:
+    path: /etc/kubernetes/super-admin.conf
+    regexp: 'server: https://{{ kube_vip_address }}:6443'
+    replace: 'server: https://127.0.0.1:6443'
+  when: not kubeadm_init_done.stat.exists
+
+# Create kube-vip.conf as a copy of super-admin.conf (already pointing to 127.0.0.1).
+# kube-vip v0.8+ always uses leader election via the Kubernetes API.
+# admin.conf (k8s 1.29+) uses O=kubeadm:cluster-admins, which has NO ClusterRoleBinding
+# until mark-control-plane runs — creating a chicken-and-egg.
+# super-admin.conf uses O=system:masters, which is immediately bound to cluster-admin
+# once the controller-manager bootstraps RBAC. kube-vip then wins the election and
+# sets the VIP, unblocking the remaining init phases.
+- name: Create kube-vip kubeconfig from super-admin.conf (system:masters credentials)
+  copy:
+    src: /etc/kubernetes/super-admin.conf
+    dest: /etc/kubernetes/kube-vip.conf
+    remote_src: true
+  when: not kubeadm_init_done.stat.exists
+
+# --- Phase 2: deploy kube-vip (with leader election, using kube-vip.conf) ---
+
 - name: Create manifests directory for static pods
   file:
     path: /etc/kubernetes/manifests
@@ -11,27 +70,142 @@
     dest: /etc/kubernetes/manifests/kube-vip.yaml
     mode: "0644"
 
-- name: Check if cluster is already initialized
-  stat:
-    path: /etc/kubernetes/admin.conf
-  register: kubeadm_init_done
+# --- Phase 3: start control plane containers ---
 
-- name: Initialize Kubernetes cluster
+- name: Configure kubelet and deploy control plane static pods
   command: >
     kubeadm init
-    --control-plane-endpoint "{{ kube_vip_address }}:6443"
-    --upload-certs
-    --pod-network-cidr "{{ pod_cidr }}"
-    --service-cidr "{{ service_cidr }}"
-  register: kubeadm_init_output
+    --config /etc/kubernetes/kubeadm-config.yaml
+    --skip-phases=preflight,certs,kubeconfig,wait-control-plane,upload-config,upload-certs,mark-control-plane,bootstrap-token,kubelet-finalize,addon,show-join-command
+  register: kubeadm_containers_started
   when: not kubeadm_init_done.stat.exists
 
-- name: Save kubeadm join command for control plane nodes
+# --- Phase 4: wait for local API server and node registration ---
+
+- name: Wait for local API server to be healthy
+  uri:
+    url: "https://127.0.0.1:6443/healthz"
+    validate_certs: false
+    status_code: 200
+  register: api_health
+  until: api_health.status == 200
+  retries: 36
+  delay: 10
+  when: kubeadm_containers_started is not skipped
+
+- name: Wait for API to accept requests (system:masters via super-admin.conf)
+  command: kubectl --kubeconfig /etc/kubernetes/super-admin.conf get nodes
+  register: api_ready
+  until: api_ready.rc == 0
+  retries: 30
+  delay: 10
+  when: kubeadm_containers_started is not skipped
+
+- name: Wait for node to register
+  command: kubectl --kubeconfig /etc/kubernetes/super-admin.conf get node {{ inventory_hostname }}
+  register: node_registered
+  until: node_registered.rc == 0
+  retries: 30
+  delay: 10
+  when: kubeadm_containers_started is not skipped
+
+# --- Phase 5: upload config phases (support --kubeconfig, use super-admin.conf) ---
+
+- name: Upload kubeadm and kubelet config
+  command: >
+    kubeadm init phase upload-config all
+    --config /etc/kubernetes/kubeadm-config.yaml
+    --kubeconfig /etc/kubernetes/super-admin.conf
+  when: kubeadm_containers_started is not skipped
+
+- name: Upload certificates and capture cert key
+  command: >
+    kubeadm init phase upload-certs --upload-certs
+    --config /etc/kubernetes/kubeadm-config.yaml
+    --kubeconfig /etc/kubernetes/super-admin.conf
+  register: upload_certs_output
+  when: kubeadm_containers_started is not skipped
+
+# --- Phase 6: wait for RBAC bootstrap and VIP ---
+# kube-vip has been running since phase 2, retrying leader election.
+# Once the controller-manager bootstraps RBAC (cluster-admin binding), kube-vip
+# wins the election and sets the VIP. Remaining phases use admin.conf (VIP).
+# IMPORTANT: do NOT patch admin.conf to 127.0.0.1 — the bootstrap-token phase writes
+# the cluster-info ConfigMap with the server URL from kubeadm-config.yaml, which must
+# be the VIP so that joining nodes can discover the correct API endpoint.
+
+- name: Wait for cluster-admin ClusterRoleBinding (RBAC bootstrap by controller-manager)
+  command: kubectl --kubeconfig /etc/kubernetes/super-admin.conf get clusterrolebinding cluster-admin
+  register: rbac_ready
+  until: rbac_ready.rc == 0
+  retries: 30
+  delay: 5
+  when: kubeadm_containers_started is not skipped
+
+- name: Wait for VIP to become reachable (kube-vip leader election complete)
+  wait_for:
+    host: "{{ kube_vip_address }}"
+    port: 6443
+    state: started
+    delay: 5
+    timeout: 120
+  when: kubeadm_containers_started is not skipped
+
+# --- Phase 7: remaining init phases using admin.conf (VIP now reachable) ---
+
+- name: Mark control plane node
+  command: kubeadm init phase mark-control-plane --config /etc/kubernetes/kubeadm-config.yaml
+  when: kubeadm_containers_started is not skipped
+
+- name: Create bootstrap tokens
+  command: kubeadm init phase bootstrap-token --config /etc/kubernetes/kubeadm-config.yaml
+  when: kubeadm_containers_started is not skipped
+
+- name: Finalize kubelet
+  command: kubeadm init phase kubelet-finalize all --config /etc/kubernetes/kubeadm-config.yaml
+  when: kubeadm_containers_started is not skipped
+
+- name: Install core addons (kube-proxy, CoreDNS)
+  command: kubeadm init phase addon all --config /etc/kubernetes/kubeadm-config.yaml
+  when: kubeadm_containers_started is not skipped
+
+# --- Phase 8: restore kubeconfigs to VIP ---
+
+- name: Restore super-admin.conf to use VIP
+  replace:
+    path: /etc/kubernetes/super-admin.conf
+    regexp: 'server: https://127.0.0.1:6443'
+    replace: 'server: https://{{ kube_vip_address }}:6443'
+  when: kubeadm_containers_started is not skipped
+
+- name: Restore kubelet.conf to use VIP
+  replace:
+    path: /etc/kubernetes/kubelet.conf
+    regexp: 'server: https://127.0.0.1:6443'
+    replace: 'server: https://{{ kube_vip_address }}:6443'
+  when: kubeadm_containers_started is not skipped
+
+- name: Restart kubelet to pick up VIP endpoint
+  systemd:
+    name: kubelet
+    state: restarted
+  when: kubeadm_containers_started is not skipped
+
+# --- Phase 9: gather join info ---
+
+- name: Get join command
+  command: kubeadm token create --print-join-command
+  register: join_command_output
+  when: kubeadm_containers_started is not skipped
+
+- name: Save join facts for other control plane nodes
   set_fact:
-    kubeadm_join_command: "{{ kubeadm_init_output.stdout | regex_search('kubeadm join.*?--discovery-token-ca-cert-hash[^\n]+', multiline=True) }}"
-    kubeadm_cert_key: "{{ kubeadm_init_output.stdout | regex_search('--certificate-key (\\S+)', '\\1') | first }}"
-  when: kubeadm_init_output is not skipped
+    kubeadm_join_command: "{{ join_command_output.stdout }}"
+    kubeadm_cert_key: "{{ upload_certs_output.stdout_lines | select('match', '^[0-9a-f]{64}$') | first }}"
+  when: kubeadm_containers_started is not skipped
   delegate_facts: true
+
+# --- Setup kubectl ---
 
 - name: Create .kube directory for ubuntu user
   file:

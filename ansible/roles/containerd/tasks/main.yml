@@ -24,8 +24,8 @@
 
 - name: Generate default containerd config
   shell: containerd config default > /etc/containerd/config.toml
-  args:
-    creates: /etc/containerd/config.toml
+  changed_when: true
+  notify: Restart containerd
 
 - name: Enable SystemdCgroup in containerd config
   replace:
