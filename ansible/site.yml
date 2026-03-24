@@ -1,0 +1,17 @@
+---
+- name: Prepare all nodes
+  hosts: k8s_cluster
+  become: true
+  roles:
+    - common
+    - containerd
+    - kubeadm
+
+- name: Bootstrap Kubernetes cluster
+  hosts: control_plane
+  become: true
+  serial:
+    - 1   # init kube1 first
+    - "100%"  # then join kube2 and kube3 in parallel
+  roles:
+    - kubernetes

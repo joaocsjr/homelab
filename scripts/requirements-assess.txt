@@ -1,0 +1,5 @@
+# Python dependencies for assess_environment.py
+requests>=2.28.0
+urllib3>=1.26.0
+# Optional: PyYAML for parsing docker-compose files
+PyYAML>=6.0

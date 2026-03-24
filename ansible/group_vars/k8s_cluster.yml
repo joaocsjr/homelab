@@ -1,0 +1,25 @@
+# ---------------------------------------------------------------------------
+# Kubernetes cluster configuration
+# ---------------------------------------------------------------------------
+
+kubernetes_version: "1.31"
+kubernetes_version_apt: "1.31.*"
+
+# VIP for the API server (kube-vip)
+kube_vip_address: "192.168.15.240"
+kube_vip_interface: "ens192"
+kube_vip_version: "v0.8.7"
+
+# First control plane node (runs kubeadm init)
+kube_init_host: "kube1"
+
+# Network
+pod_cidr: "10.244.0.0/16"
+service_cidr: "10.96.0.0/12"
+
+# Longhorn data disk
+longhorn_data_disk: /dev/sdb
+longhorn_data_path: /var/lib/longhorn
+
+# MetalLB IP pool
+metallb_ip_range: "192.168.15.200-192.168.15.220"

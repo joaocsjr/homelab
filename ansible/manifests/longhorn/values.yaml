@@ -1,0 +1,17 @@
+defaultSettings:
+  defaultDataPath: /var/lib/longhorn
+  defaultReplicaCount: 3
+  storageMinimalAvailablePercentage: 10
+  replicaSoftAntiAffinity: false
+  nodeDownPodDeletionPolicy: delete-both-statefulset-and-deployment-pod
+
+persistence:
+  defaultClass: true
+  defaultClassReplicaCount: 3
+  reclaimPolicy: Retain
+
+ingress:
+  enabled: true
+  ingressClassName: nginx
+  host: longhorn.cacttus.us
+  tls: false

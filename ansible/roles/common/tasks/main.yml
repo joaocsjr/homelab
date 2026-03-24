@@ -1,0 +1,76 @@
+---
+- name: Disable swap permanently
+  replace:
+    path: /etc/fstab
+    regexp: '^([^#].*\s+swap\s+.*)$'
+    replace: '# \1'
+
+- name: Disable swap now
+  command: swapoff -a
+  changed_when: false
+
+- name: Load required kernel modules at boot
+  copy:
+    dest: /etc/modules-load.d/k8s.conf
+    content: |
+      overlay
+      br_netfilter
+
+- name: Load kernel modules now
+  modprobe:
+    name: "{{ item }}"
+    state: present
+  loop:
+    - overlay
+    - br_netfilter
+
+- name: Set sysctl params for Kubernetes networking
+  sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/k8s.conf
+    reload: true
+  loop:
+    - { key: net.bridge.bridge-nf-call-iptables,  value: "1" }
+    - { key: net.bridge.bridge-nf-call-ip6tables, value: "1" }
+    - { key: net.ipv4.ip_forward,                 value: "1" }
+
+- name: Install required packages
+  apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+      - lsb-release
+      - parted
+    state: present
+    update_cache: true
+
+- name: Partition data disk if not already partitioned
+  parted:
+    device: "{{ longhorn_data_disk }}"
+    number: 1
+    state: present
+    fs_type: ext4
+  register: disk_partitioned
+
+- name: Format data disk partition
+  filesystem:
+    fstype: ext4
+    dev: "{{ longhorn_data_disk }}1"
+  when: disk_partitioned.changed
+
+- name: Create Longhorn data directory
+  file:
+    path: "{{ longhorn_data_path }}"
+    state: directory
+    mode: "0755"
+
+- name: Mount data disk
+  mount:
+    path: "{{ longhorn_data_path }}"
+    src: "{{ longhorn_data_disk }}1"
+    fstype: ext4
+    opts: defaults
+    state: mounted

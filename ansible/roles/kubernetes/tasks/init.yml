@@ -1,0 +1,57 @@
+---
+- name: Create manifests directory for static pods
+  file:
+    path: /etc/kubernetes/manifests
+    state: directory
+    mode: "0755"
+
+- name: Deploy kube-vip static pod manifest
+  template:
+    src: kube-vip.yaml.j2
+    dest: /etc/kubernetes/manifests/kube-vip.yaml
+    mode: "0644"
+
+- name: Check if cluster is already initialized
+  stat:
+    path: /etc/kubernetes/admin.conf
+  register: kubeadm_init_done
+
+- name: Initialize Kubernetes cluster
+  command: >
+    kubeadm init
+    --control-plane-endpoint "{{ kube_vip_address }}:6443"
+    --upload-certs
+    --pod-network-cidr "{{ pod_cidr }}"
+    --service-cidr "{{ service_cidr }}"
+  register: kubeadm_init_output
+  when: not kubeadm_init_done.stat.exists
+
+- name: Save kubeadm join command for control plane nodes
+  set_fact:
+    kubeadm_join_command: "{{ kubeadm_init_output.stdout | regex_search('kubeadm join.*?--discovery-token-ca-cert-hash[^\n]+', multiline=True) }}"
+    kubeadm_cert_key: "{{ kubeadm_init_output.stdout | regex_search('--certificate-key (\\S+)', '\\1') | first }}"
+  when: kubeadm_init_output is not skipped
+  delegate_facts: true
+
+- name: Create .kube directory for ubuntu user
+  file:
+    path: /home/ubuntu/.kube
+    state: directory
+    owner: ubuntu
+    group: ubuntu
+    mode: "0755"
+
+- name: Copy admin kubeconfig for ubuntu user
+  copy:
+    src: /etc/kubernetes/admin.conf
+    dest: /home/ubuntu/.kube/config
+    remote_src: true
+    owner: ubuntu
+    group: ubuntu
+    mode: "0600"
+
+- name: Fetch kubeconfig to local machine
+  fetch:
+    src: /etc/kubernetes/admin.conf
+    dest: "{{ playbook_dir }}/../kubeconfig"
+    flat: true

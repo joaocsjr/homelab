@@ -1,0 +1,8 @@
+---
+- name: Initialize cluster on first control plane node
+  include_tasks: init.yml
+  when: inventory_hostname == kube_init_host
+
+- name: Join remaining control plane nodes
+  include_tasks: join.yml
+  when: inventory_hostname != kube_init_host

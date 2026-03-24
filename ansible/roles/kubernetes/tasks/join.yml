@@ -1,0 +1,29 @@
+---
+- name: Check if node has already joined
+  stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: kubelet_conf
+
+- name: Join as control plane node
+  command: >
+    {{ hostvars[kube_init_host]['kubeadm_join_command'] }}
+    --control-plane
+    --certificate-key {{ hostvars[kube_init_host]['kubeadm_cert_key'] }}
+  when: not kubelet_conf.stat.exists
+
+- name: Create .kube directory for ubuntu user
+  file:
+    path: /home/ubuntu/.kube
+    state: directory
+    owner: ubuntu
+    group: ubuntu
+    mode: "0755"
+
+- name: Copy admin kubeconfig for ubuntu user
+  copy:
+    src: /etc/kubernetes/admin.conf
+    dest: /home/ubuntu/.kube/config
+    remote_src: true
+    owner: ubuntu
+    group: ubuntu
+    mode: "0600"

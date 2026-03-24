@@ -1,0 +1,27 @@
+# macOS
+.DS_Store
+
+# OVA/ISO images
+*.ova
+*.iso
+
+# Terraform state (contains sensitive resource IDs)
+*.tfstate
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+
+# Kubeconfig gerado pelo Ansible
+kubeconfig
+
+# Relatórios de assessment
+assessment-report.*
+
+# Claude / agentes internos
+.claude/
+.agents/
+.kiro/
+.vscode/
+skills-lock.json
+execute.sh
+lxc-inventory.json
